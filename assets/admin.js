@@ -4,7 +4,7 @@
   var C = window.Cheum, F = window.CheumForm, esc = C.esc;
   var app = document.getElementById('app');
   var SCOPE = 'admin';
-  var BUILD = '2026-11-23 i · 새로고침 시 재로그인';
+  var BUILD = '2026-12-18 j · AWS 겸용';
   var S = { tab: 'co', view: 'all', q: '', companies: [], users: [], me: '' };
 
   function tok() { return C.token(SCOPE); }
@@ -99,7 +99,7 @@
   }
 
   function filesHtml(files) {
-    return files.length ? '<ul>' + files.map(function (f) { return '<li><a href="' + esc(C.fileUrl(f.file_path, f.file_name)) + '" download="' + esc(f.file_name) + '" rel="noopener" title="클릭하면 다운로드">↓ ' + esc(f.file_name) + '</a></li>'; }).join('') + '</ul>' : '<span class="q-count">-</span>';
+    return files.length ? '<ul>' + files.map(function (f) { return '<li><button type="button" class="q-link q-dlink" data-dl="' + f.id + '" title="클릭하면 다운로드">↓ ' + esc(f.file_name) + '</button></li>'; }).join('') + '</ul>' : '<span class="q-count">-</span>';
   }
   /* 20자까지만 표시, 넘으면 ... (전체는 마우스를 올리면 표시) */
   function cut20(t) { t = String(t || '').trim(); return t.length > 20 ? t.slice(0, 20) + '...' : t; }
@@ -129,6 +129,12 @@
           return rows;
         }).join('') + '</tbody></table></div>' : '<div class="q-card q-empty">조회된 업체가 없습니다.</div>';
     }
+    res.querySelectorAll('[data-dl]').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var f = null; S.companies.forEach(function (c) { c.sites.forEach(function (s) { s.files.forEach(function (x) { if (x.id === b.getAttribute('data-dl')) f = x; }); }); });
+        if (f) C.download({ id: f.id, file_name: f.file_name, file_path: f.file_path }, tok()).catch(function (e) { alert(e.message); });
+      });
+    });
     res.querySelectorAll('[data-detail]').forEach(function (b) {
       b.addEventListener('click', function () {
         var c = S.companies.filter(function (x) { return x.id === b.getAttribute('data-detail'); })[0];
@@ -164,7 +170,7 @@
       '<div class="q-eh"></div>' +
       '<div class="q-card q-danger" style="margin:14px 0 0"><h2 class="q-h2">회사정보 삭제</h2><p class="q-hint" data-dh></p>' +
       '<button type="button" class="q-btn q-btn-red" data-delco>회사정보 삭제</button><p class="q-msg" data-dm role="alert"></p></div>';
-    form = F.create(dlg.bd.querySelector('.q-eh'), { mode: 'edit', data: c, fullNames: true,
+    form = F.create(dlg.bd.querySelector('.q-eh'), { mode: 'edit', data: c, fullNames: true, getToken: tok,
       onDeleteSite: function (id) { return call('delete_site', { p_site_id: id }); },
       onSitesChange: upd,
       onSaveSite: function (site) { return call('save_site', { p: site, p_company_id: c.id }); },

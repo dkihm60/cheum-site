@@ -114,7 +114,7 @@
       tb.innerHTML = s._files.length ? s._files.map(function (f, i) {
         var saved = !!f.file_path, full = saved ? f.file_name : f.file.name;
         var dl = saved
-          ? '<a class="q-btn q-btn-line q-btn-sm q-dlbtn" href="' + C.esc(C.fileUrl(f.file_path, full)) + '" download="' + C.esc(full) + '" rel="noopener" aria-label="' + C.esc(full) + ' 다운로드">다운로드</a>'
+          ? '<button type="button" class="q-btn q-btn-line q-btn-sm q-dlbtn" data-act="dl" data-i="' + i + '" aria-label="' + C.esc(full) + ' 다운로드">다운로드</button>'
           : '<span class="q-pend">저장 후 가능</span>';
         return '<tr><td class="c-no">' + (i + 1) + '</td><td class="c-nm" title="' + C.esc(full) + '">' + C.esc(opt.fullNames ? full : shortName(full)) +
           (saved ? '' : ' <small class="q-pend">(' + (opt.onSaveSite ? '저장 시 업로드' : '등록 시 업로드') + ')</small>') + '</td>' +
@@ -176,6 +176,12 @@
       else if (act === 'pick') s.querySelector('input[type=file]').click();
       else if (act === 'rm-file') { s._files.splice(+b.getAttribute('data-i'), 1); renderFiles(s); setDirty(s, true); }
       else if (act === 'save-site') saveSite(s, b);
+      else if (act === 'dl') {
+        var f = s._files[+b.getAttribute('data-i')]; if (!f || !f.file_path) return;
+        b.disabled = true;
+        C.download({ id: f.id, file_name: f.file_name, file_path: f.file_path }, opt.getToken && opt.getToken())
+          .catch(function (er) { say(er.message); }).then(function () { setTimeout(function () { b.disabled = false; }, 600); });
+      }
       else if (act === 'addr') openAddr();
       else if (act === 'pwopen') pwToggle($('.q-pwbox').hidden);
       else if (act === 'pwcancel') pwToggle(false);

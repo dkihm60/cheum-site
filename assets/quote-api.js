@@ -1,14 +1,18 @@
-/* 채움 견적의뢰 — Supabase 호출 + 공통 유틸 (SDK 없이 fetch만 사용) */
+/* 채움 견적의뢰 — 서버 호출 + 공통 유틸 (SDK 없이 fetch만 사용)
+   서버는 설정(assets/quote-config.js)으로 선택합니다: provider 'supabase'(기본) 또는 'aws'(API Gateway + Lambda + RDS + S3) */
 (function () {
   'use strict';
-  var cfg = window.CHEUM_SUPABASE || {};
+  var cfg = window.CHEUM_API || window.CHEUM_SUPABASE || {};
+  var PROVIDER = cfg.provider === 'aws' ? 'aws' : 'supabase';
   var BASE = String(cfg.url || '').replace(/\/+$/, '');
   var KEY = cfg.anonKey || '';
+  var READY = PROVIDER === 'aws' ? !!BASE : !!(BASE && KEY);
+  var RPC_BASE = PROVIDER === 'aws' ? '/rpc/' : '/rest/v1/rpc/';
   var BUCKET = 'quote-files';
   /* 새 Publishable 키(sb_publishable_…)는 apikey 헤더로만 보내고, 예전 JWT형 anon 키는 Authorization 에도 보냅니다 */
   function hdr(extra) {
-    var h = { apikey: KEY };
-    if (/^eyJ/.test(KEY)) h.Authorization = 'Bearer ' + KEY;
+    var h = {};
+    if (PROVIDER !== 'aws') { h.apikey = KEY; if (/^eyJ/.test(KEY)) h.Authorization = 'Bearer ' + KEY; }
     for (var k in extra) h[k] = extra[k];
     return h;
   }
@@ -32,11 +36,11 @@
   }
   try { sessionStorage.removeItem('cheum_tok_admin'); sessionStorage.removeItem('cheum_tok_customer'); } catch (e) { /* 이전 버전이 남긴 토큰 정리 */ }
   function endSessions() {
-    if (!BASE || !KEY) return;
+    if (!READY) return;
     Object.keys(mem).forEach(function (k) {
       var t = mem[k]; if (!t) return; mem[k] = null;
       try {
-        fetch(BASE + '/rest/v1/rpc/logout', { method: 'POST', keepalive: true, headers: hdr({ 'Content-Type': 'application/json' }), body: JSON.stringify({ p_token: t }) });
+        fetch(BASE + RPC_BASE + 'logout', { method: 'POST', keepalive: true, headers: hdr({ 'Content-Type': 'application/json' }), body: JSON.stringify({ p_token: t }) });
       } catch (e) { /* 무시 */ }
     });
   }
@@ -47,8 +51,8 @@
     return MSG[m] || '처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.';
   }
   function rpc(fn, args) {
-    if (!BASE || !KEY) return Promise.reject(new Error('서비스 연결 설정이 아직 되어 있지 않습니다.'));
-    return fetch(BASE + '/rest/v1/rpc/' + fn, {
+    if (!READY) return Promise.reject(new Error('서비스 연결 설정이 아직 되어 있지 않습니다.'));
+    return fetch(BASE + RPC_BASE + fn, {
       method: 'POST',
       headers: hdr({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(args || {})
@@ -58,7 +62,7 @@
         if (!res.ok) {
           var m = j && j.message, c = j && j.code, err;
           if (m && (m.indexOf('ERR:') === 0 || MSG[m])) err = new Error(msgOf(m));
-          else if (c === 'PGRST202' || res.status === 404) err = new Error('서버(Supabase) 설정이 최신이 아닙니다. 관리자에게 문의해 주세요. [함수 없음: ' + fn + ' — SQL 스키마 재실행 필요]');
+          else if (c === 'PGRST202' || res.status === 404) err = new Error('서버 설정이 최신이 아닙니다. 관리자에게 문의해 주세요. [함수 없음: ' + fn + ']');
           else if (res.status === 401 || res.status === 403) err = new Error('서버 접근 키가 올바르지 않거나 권한이 없습니다. [' + res.status + ']');
           else err = new Error('처리 중 오류가 발생했습니다. 잠시 후 다시 시도해 주세요. [' + (c || res.status) + (m ? ': ' + String(m).slice(0, 80) : '') + ']');
           err.code = m; throw err;
@@ -79,7 +83,9 @@
     if (f.size === 0) return '"' + f.name + '" — 빈 파일입니다.';
     return '';
   }
+  /* 첨부파일 업로드: supabase=저장소로 직접 / aws=서버가 발급한 서명 폼으로 S3 에 직접 */
   function upload(file) {
+    if (PROVIDER === 'aws') return uploadAws(file);
     var path = uuid() + '/' + uuid().replace(/-/g, '').slice(0, 16) + '.' + extOf(file.name);
     return fetch(BASE + '/storage/v1/object/' + BUCKET + '/' + path, {
       method: 'POST',
@@ -90,7 +96,30 @@
       return { file_name: file.name, file_path: path, file_size: file.size };
     }, function () { throw new Error('"' + file.name + '" 업로드 중 연결이 끊어졌습니다.'); });
   }
+  function uploadAws(file) {
+    var type = file.type || 'application/octet-stream';
+    return rpc('file_upload_url', { name: file.name, size: file.size, type: type }).then(function (u) {
+      var fd = new FormData();
+      Object.keys(u.fields).forEach(function (k) { fd.append(k, u.fields[k]); });
+      fd.append('file', file);                                    // S3 규칙: file 항목은 맨 마지막
+      return fetch(u.url, { method: 'POST', body: fd }).then(function (res) {
+        if (!res.ok) throw new Error('"' + file.name + '" 업로드에 실패했습니다.');
+        return { file_name: file.name, file_path: u.path, file_size: file.size };
+      }, function () { throw new Error('"' + file.name + '" 업로드 중 연결이 끊어졌습니다.'); });
+    });
+  }
   function fileUrl(path, name) { return BASE + '/storage/v1/object/public/' + BUCKET + '/' + path + (name ? '?download=' + encodeURIComponent(name) : ''); }
+
+  /* 첨부파일 다운로드: supabase=공개 링크 / aws=로그인 토큰으로 권한 확인 후 60초짜리 임시 주소 발급 */
+  function startDownload(url, name) {
+    var a = document.createElement('a');
+    a.href = url; a.download = name || ''; a.rel = 'noopener'; a.style.display = 'none';
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+  function download(file, tok) {
+    if (PROVIDER !== 'aws') { startDownload(fileUrl(file.file_path, file.file_name), file.file_name); return Promise.resolve(); }
+    return rpc('file_download_url', { p_token: tok, p_file_id: file.id }).then(function (r) { startDownload(r.url, r.file_name || file.file_name); });
+  }
 
   /* 사업자등록번호 검증번호(체크섬) */
   function digits(s) { return String(s || '').replace(/\D/g, ''); }
@@ -127,7 +156,7 @@
   }
 
   window.Cheum = {
-    ready: !!(BASE && KEY), rpc: rpc, upload: upload, fileUrl: fileUrl, checkFile: checkFile,
+    ready: READY, provider: PROVIDER, rpc: rpc, upload: upload, download: download, fileUrl: fileUrl, checkFile: checkFile,
     token: token, validBiz: validBiz, fmtBiz: fmtBiz, fmtPhone: fmtPhone, digits: digits,
     esc: esc, size: size, EXT_OK: EXT_OK, MAX_MB: MAX_MB
   };

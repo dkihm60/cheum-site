@@ -247,3 +247,6 @@ dialog.q-dlg::backdrop{background:rgba(20,18,18,.6)}
   .q-site-no{white-space:nowrap}
   .q-site-ops{flex-wrap:wrap;gap:8px}
 }
+
+.q-dlink{text-align:left;font-size:13px;color:var(--red-deep);text-decoration:underline;padding:1px 0;overflow-wrap:anywhere}
+.q-dlink:hover{color:var(--red)}

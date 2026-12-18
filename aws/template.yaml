@@ -1,0 +1,503 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  주식회사 채움 홈페이지 + 견적의뢰 시스템 (S3 + CloudFront / API Gateway + Lambda / RDS PostgreSQL / 비공개 S3).
+  배포: aws/deploy.sh  (자세한 설명: aws/README.md)
+
+# ─────────────────────────────────────────────────────────────────────────────
+Parameters:
+  DomainName:
+    Type: String
+    Default: cheum56.com
+    Description: 루트 도메인 (www 없는 주소). www 주소로 자동 이동합니다.
+  WwwDomainName:
+    Type: String
+    Default: www.cheum56.com
+    Description: 대표 주소
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: >-
+      CloudFront용 ACM 인증서 ARN (반드시 미국 동부(버지니아 북부, us-east-1)에서 발급, cheum56.com 과 www.cheum56.com 포함).
+      비워 두면 CloudFront 기본 주소(xxxx.cloudfront.net)로만 접속되는 시험 모드입니다.
+  HostedZoneId:
+    Type: String
+    Default: ''
+    Description: >-
+      Route 53 호스팅 영역 ID (선택). 입력하면 루트·www 주소가 CloudFront 로 자동 연결됩니다.
+      가비아 DNS 를 계속 쓰면 비워 두세요. (이 경우 www 만 CNAME 으로 연결 가능, aws/README.md 참고)
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: RDS 인스턴스 크기 (업체 수천 곳 규모까지는 micro 로 충분)
+  DbStorageGb:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: DB 저장 공간(GB)
+  CleanupDryRun:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      고아 첨부파일 정리 작업. true = 삭제하지 않고 로그만 남김(권장 시작값), false = 실제 삭제.
+  AlarmEmail:
+    Type: String
+    Default: ''
+    Description: 오류·용량 경보를 받을 이메일 (선택)
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, '']]
+  HasHostedZone: !And
+    - !Not [!Equals [!Ref HostedZoneId, '']]
+    - !Not [!Equals [!Ref CertificateArn, '']]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+
+# ─────────────────────────────────────────────────────────────────────────────
+Resources:
+  # ===== 네트워크 (DB 는 인터넷에 공개하지 않고 Lambda 만 접근) =====
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: cheum-vpc }]
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: cheum-private-a }]
+
+  SubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: cheum-private-c }]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: cheum-private-rt }]
+
+  RouteAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetA, RouteTableId: !Ref PrivateRouteTable }
+
+  RouteAssocC:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref SubnetC, RouteTableId: !Ref PrivateRouteTable }
+
+  # S3 게이트웨이 엔드포인트(무료): NAT 게이트웨이(월 약 5만 원) 없이 Lambda 가 S3 를 사용
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      RouteTableIds: [!Ref PrivateRouteTable]
+
+  LambdaSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Cheum Lambda functions
+      VpcId: !Ref Vpc
+
+  DbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Cheum RDS - allow 5432 from Lambda only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSg
+
+  # ===== 데이터베이스 =====
+  DbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: 채움 DB 관리 계정
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"cheum_admin"}'
+        GenerateStringKey: password
+        PasswordLength: 28
+        ExcludePunctuation: true
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Cheum private subnets
+      SubnetIds: [!Ref SubnetA, !Ref SubnetC]
+
+  Db:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot          # 스택을 지워도 마지막 스냅샷을 남김
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: '16'
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: !Ref DbStorageGb
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: cheum
+      MasterUsername: cheum_admin
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups: [!Ref DbSg]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 7
+      DeletionProtection: true
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+
+  # ===== 파일 저장소 (비공개: 서명된 임시 주소로만 업로드·다운로드) =====
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: [!Sub 'https://${DomainName}', !Sub 'https://${WwwDomainName}', !Sub 'https://${Distribution.DomainName}']   # 마지막은 CloudFront 기본 주소(도메인 연결 전 시험용)
+            AllowedMethods: [POST, GET]
+            AllowedHeaders: ['*']
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+
+  # ===== 홈페이지 (S3 + CloudFront) =====
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SiteOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-site-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # 루트 주소(cheum56.com) → 대표 주소(www.cheum56.com) 로 영구 이동
+  RedirectFunction:
+    Type: AWS::CloudFront::Function
+    Condition: HasCertificate
+    Properties:
+      Name: !Sub '${AWS::StackName}-www-redirect'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: 루트 도메인을 www 로 이동
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        function handler(event) {
+          var req = event.request;
+          var host = req.headers.host ? req.headers.host.value : '';
+          if (host === '${DomainName}') {
+            var qs = '';
+            var q = req.querystring || {};
+            var parts = [];
+            for (var k in q) { parts.push(q[k].multiValue ? q[k].multiValue.map(function (m) { return k + '=' + m.value; }).join('&') : (q[k].value === '' ? k : k + '=' + q[k].value)); }
+            if (parts.length) qs = '?' + parts.join('&');
+            return { statusCode: 301, statusDescription: 'Moved Permanently',
+                     headers: { location: { value: 'https://${WwwDomainName}' + req.uri + qs } } };
+          }
+          return req;
+        }
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName} 홈페이지'
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_200            # 한국 포함 아시아·북미·유럽
+        Aliases: !If [HasCertificate, [!Ref DomainName, !Ref WwwDomainName], !Ref 'AWS::NoValue']
+        ViewerCertificate: !If
+          - HasCertificate
+          - { AcmCertificateArn: !Ref CertificateArn, SslSupportMethod: sni-only, MinimumProtocolVersion: TLSv1.2_2021 }
+          - { CloudFrontDefaultCertificate: true }
+        Origins:
+          - Id: site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt SiteOac.Id
+            S3OriginConfig: { OriginAccessIdentity: '' }
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # Managed-CachingOptimized (원본의 Cache-Control 을 따름)
+          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03  # Managed-SecurityHeadersPolicy
+          FunctionAssociations: !If
+            - HasCertificate
+            - [{ EventType: viewer-request, FunctionARN: !GetAtt RedirectFunction.FunctionARN }]
+            - !Ref 'AWS::NoValue'
+
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                'AWS:SourceArn': !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+
+  # (선택) Route 53 사용 시 루트·www 를 CloudFront 로 자동 연결
+  DnsRoot:
+    Type: AWS::Route53::RecordSet
+    Condition: HasHostedZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub '${DomainName}.'
+      Type: A
+      AliasTarget: { DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2 }   # CloudFront 고정 영역 ID
+  DnsRootV6:
+    Type: AWS::Route53::RecordSet
+    Condition: HasHostedZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub '${DomainName}.'
+      Type: AAAA
+      AliasTarget: { DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2 }
+  DnsWww:
+    Type: AWS::Route53::RecordSet
+    Condition: HasHostedZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub '${WwwDomainName}.'
+      Type: A
+      AliasTarget: { DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2 }
+  DnsWwwV6:
+    Type: AWS::Route53::RecordSet
+    Condition: HasHostedZone
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Sub '${WwwDomainName}.'
+      Type: AAAA
+      AliasTarget: { DNSName: !GetAtt Distribution.DomainName, HostedZoneId: Z2FDTNDATAQYW2 }
+
+  # ===== API (API Gateway HTTP API + Lambda) =====
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Sub 'https://${DomainName}', !Sub 'https://${WwwDomainName}', !Sub 'https://${Distribution.DomainName}']
+        AllowMethods: [POST, OPTIONS]
+        AllowHeaders: [content-type]
+        MaxAge: 3600
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 30       # 악용·무차별 대입 완화 (초당 평균 15회, 순간 30회)
+        ThrottlingRateLimit: 15
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: src/index.api
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      MemorySize: 512
+      Timeout: 15
+      VpcConfig:
+        SecurityGroupIds: [!Ref LambdaSg]
+        SubnetIds: [!Ref SubnetA, !Ref SubnetC]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Db.Endpoint.Address
+          DB_PORT: !GetAtt Db.Endpoint.Port
+          DB_NAME: cheum
+          DB_USER: cheum_admin
+          DB_PASSWORD: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+          FILES_BUCKET: !Ref FilesBucket
+          MAX_FILE_MB: '30'
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: [s3:PutObject, s3:GetObject]
+              Resource: !Sub '${FilesBucket.Arn}/files/*'
+      Events:
+        Rpc:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /rpc/{fn}
+            Method: ANY
+
+  # DB 초기화(1회, 수동 실행): 인터넷에 연결된 주소가 없고 aws lambda invoke 로만 실행됩니다
+  DbInitFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: src/index.dbinit
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 120
+      VpcConfig:
+        SecurityGroupIds: [!Ref LambdaSg]
+        SubnetIds: [!Ref SubnetA, !Ref SubnetC]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Db.Endpoint.Address
+          DB_PORT: !GetAtt Db.Endpoint.Port
+          DB_NAME: cheum
+          DB_USER: cheum_admin
+          DB_PASSWORD: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+
+  # 매일 03:30(한국시간) 고아 첨부파일 정리
+  CleanupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: lambda/
+      Handler: src/index.cleanup
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 300
+      VpcConfig:
+        SecurityGroupIds: [!Ref LambdaSg]
+        SubnetIds: [!Ref SubnetA, !Ref SubnetC]
+      Environment:
+        Variables:
+          DB_HOST: !GetAtt Db.Endpoint.Address
+          DB_PORT: !GetAtt Db.Endpoint.Port
+          DB_NAME: cheum
+          DB_USER: cheum_admin
+          DB_PASSWORD: !Sub '{{resolve:secretsmanager:${DbSecret}:SecretString:password}}'
+          FILES_BUCKET: !Ref FilesBucket
+          CLEANUP_DRY_RUN: !Ref CleanupDryRun
+          ORPHAN_DAYS: '3'
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt FilesBucket.Arn
+            - Effect: Allow
+              Action: s3:DeleteObject
+              Resource: !Sub '${FilesBucket.Arn}/files/*'
+      Events:
+        Daily:
+          Type: Schedule
+          Properties:
+            Schedule: cron(30 18 * * ? *)
+
+  # ===== 로그 보관 30일 + 경보 =====
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ApiFunction}'
+      RetentionInDays: 30
+  DbInitLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${DbInitFunction}'
+      RetentionInDays: 30
+  CleanupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${CleanupFunction}'
+      RetentionInDays: 30
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription: [{ Protocol: email, Endpoint: !Ref AlarmEmail }]
+
+  ApiErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmDescription: API 오류(5분간 5회 이상)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ApiFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+  DbStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlarmEmail
+    Properties:
+      AlarmDescription: DB 여유 공간 3GB 미만
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions: [{ Name: DBInstanceIdentifier, Value: !Ref Db }]
+      Statistic: Minimum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 3221225472
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+
+# ─────────────────────────────────────────────────────────────────────────────
+Outputs:
+  ApiUrl:
+    Description: 화면 설정(quote-config.js)에 들어가는 API 주소
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  SiteBucketName:
+    Value: !Ref SiteBucket
+  FilesBucketName:
+    Value: !Ref FilesBucket
+  DistributionId:
+    Value: !Ref Distribution
+  DistributionDomain:
+    Description: 가비아 등 외부 DNS 를 쓸 때 www 의 CNAME 값
+    Value: !GetAtt Distribution.DomainName
+  DbInitFunctionName:
+    Value: !Ref DbInitFunction
+  CleanupFunctionName:
+    Value: !Ref CleanupFunction
+  DbEndpoint:
+    Value: !GetAtt Db.Endpoint.Address
+  DbSecretArn:
+    Description: DB 관리 비밀번호가 보관된 Secrets Manager 항목 (직접 접속이 필요할 때만 사용)
+    Value: !Ref DbSecret

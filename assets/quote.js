@@ -129,7 +129,7 @@
       stage.querySelector('[data-act="logout"]').addEventListener('click', function () { reset(); say('로그아웃되었습니다.', true); qs.focus(); });
 
       form = F.create($('#edHost'), {
-        mode: 'edit', data: c,
+        mode: 'edit', data: c, getToken: tok,
         onDeleteSite: function (id) { return C.rpc('delete_site', { p_token: tok(), p_site_id: id }).catch(function (e) { expired(e); throw e; }); },
         onSitesChange: function () { updateDel(); head(); },
         onSaveSite: function (site) { return C.rpc('save_site', { p_token: tok(), p: site }).catch(function (e) { expired(e); throw e; }); },
